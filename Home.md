@@ -1,1 +1,1 @@
-Welcome to the appstore-reviews-pipeline wiki!
+Please find pages on the right for documentation.
