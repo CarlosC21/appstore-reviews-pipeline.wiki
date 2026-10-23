@@ -1,19 +1,23 @@
+# Runbook
+
+Operating guide for the pipeline. For how it works and why, see Design & Decisions.
+
 ## 1. Overview
 
-The ingest script downloads two Kaggle datasets, keeps a new snapshot only when the data has changed, and writes one metadata record per run.
+| Stage | Script | Output |
+|---|---|---|
+| 1. Ingest | `src/ingest/download_kaggle.py` | `data/raw/` snapshots and `data/metadata/` records |
+| 2. Process | `src/transform/spark_job.py` | `data/processed/reviews/` (Parquet) and `data/processing_runs/` records |
 
-| Item | Value |
-|---|---|
-| Script | `src/ingest/download_kaggle.py` |
-| Config | `config/config.yaml` |
-| Run mode | Manual, from a local machine (scheduling is planned) |
-| Safe to rerun | Yes. Unchanged data creates no new snapshot. |
+Both stages are run manually from a local machine (scheduling is planned) and are safe to rerun.
 
 ## 2. Prerequisites
 
 - Python 3.10 or newer (`python --version`)
 - Git
 - A Kaggle account with an API token
+- A JDK for Spark (Java 17 or newer for Spark 4). Check with `java -version`.
+- **Windows only:** `winutils.exe` and `hadoop.dll` for Spark writes (see Setup)
 - Windows PowerShell commands are shown. On Mac/Linux, activate the environment with `source venv/bin/activate`.
 
 ## 3. Setup
@@ -45,58 +49,90 @@ kaggle datasets list -s reviews
 ```
 A table of results means it works.
 
+### Spark on Windows
+
+Spark's local file writes call Hadoop code that needs two native helpers on Windows. Linux and cloud storage do not need this.
+
+1. Find the Hadoop version PySpark bundles: `Get-ChildItem venv\Lib\site-packages\pyspark\jars\hadoop-client-api-*.jar`
+2. Put `winutils.exe` and `hadoop.dll` in `<folder>\bin\`, for example `C:\hadoop\hadoop-win-utils\bin\`. Community builds lag behind Spark's bundled Hadoop. Build 3.3.6 worked against Hadoop 3.5.0 here. These are unsigned third-party binaries, so check the source first.
+3. Set `HADOOP_HOME` to the folder that **contains** `bin` (not `bin` itself): `setx HADOOP_HOME "C:\hadoop\hadoop-win-utils"`, then restart the terminal and VS Code.
+
+The job adds `%HADOOP_HOME%\bin` to `PATH` itself, so you do not need to edit `PATH`. If `HADOOP_HOME` is missing, it stops immediately with a clear message.
+
 ## 4. Run and verify
 
-From the project root, with the virtual environment active:
+From the project root, with the virtual environment active.
+
+### Stage 1: Ingest
 
 ```
 python src/ingest/download_kaggle.py
 ```
 
-**Success looks like this:**
 - The last log line is `Run summary: {...}` with `new` or `unchanged` for each dataset.
-- The exit code is `0` (`echo $LASTEXITCODE`).
-- First run: one folder per dataset under `data/raw/<dataset>/`, one JSON file per dataset under `data/metadata/<dataset>/`, and a log file in `logs/`.
-- Rerun with unchanged data: summary shows `unchanged`, no new folder under `data/raw`, and one new metadata record per dataset.
+- First run: one folder per dataset under `data/raw/<dataset>/`, a metadata record under `data/metadata/<dataset>/`, and a log file in `logs/`.
+- Rerun with unchanged data: `unchanged`, no new folder under `data/raw`, and one new metadata record per dataset.
+
+### Stage 2: Process
+
+```
+python src/transform/spark_job.py            # process the latest snapshots, skip if already done
+python src/transform/spark_job.py --force    # reprocess even if already done
+```
+
+- **Success:** six `[PASS]` lines, then `Published 10746 rows to ...\data\processed\reviews`.
+- **Rerun with the same snapshots:** `Inputs unchanged since run <timestamp>: nothing to do`. This is normal, and `--force` overrides it.
+- **A failed check:** a `[FAIL]` line and a `DataQualityError`. Nothing is published and no run record is written.
+- The log line `Spark <version> | master=local[N] | default parallelism=N` confirms the configured core count.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Every dataset finished (`new` or `unchanged`) |
-| `1` | At least one dataset failed. The summary line shows which. |
+| `0` | Success (or, for Stage 2, nothing to do) |
+| `1` | At least one dataset failed (Stage 1) or the job failed (Stage 2). The log shows why. |
 
-One failed dataset does not stop the others.
+One failed dataset does not stop the others in Stage 1.
 
 ## 5. Configuration reference
 
-All settings are in `config/config.yaml`. Relative paths are resolved against the project root, so the script works from any folder.
+All settings are in `config/config.yaml`. Relative paths are resolved against the project root, so the scripts work from any folder.
 
 | Key | Purpose |
 |---|---|
-| `paths.raw_base` | Committed snapshots |
+| `paths.raw_base` | Committed raw snapshots |
 | `paths.staging_dir` | Temporary download area. Must be on the same drive as `raw_base` so the final move is atomic. |
-| `paths.metadata_dir` | One JSON record per run per dataset |
-| `paths.log_dir` | Daily log files (`ingest_<date>.log`) |
-| `settings.checksum_algorithm` | Hash algorithm, `sha256` by default. Records store the algorithm used. |
+| `paths.metadata_dir` | One ingest record per run per dataset |
+| `paths.log_dir` | Daily log files (`ingest_<date>.log`, `transform_<date>.log`) |
+| `paths.processed_base` | Parquet output. The job also uses `_staging` under it. |
+| `paths.run_records_dir` | One record per successful Stage 2 run |
+| `settings.checksum_algorithm` | Hash algorithm, `sha256` by default |
 | `settings.log_level` | `DEBUG`, `INFO`, or `WARNING` |
 | `datasets` | List of `name` and `kaggle_id`. Add an entry to ingest another dataset. |
+| `spark.master` | Threads Spark may use, for example `local[4]` (default `local[2]`) |
+| `spark.shuffle_partitions` | Partitions per shuffle. Spark's default of 200 is far too many for this data size. |
+| `transform.google_app_name` | App name for the Google data (the file does not name its app). The job refuses to run with a blank or `TODO` value. |
+| `transform.partition_columns` | Output partition columns, `[platform, review_year]` |
 
-**Add a dataset:** append a `name` (lowercase, underscores) and its `kaggle_id` (`owner/dataset-name`) under `datasets`. No code change is needed.
+**Add a dataset to ingest:** append a `name` (lowercase, underscores) and its `kaggle_id` (`owner/dataset-name`) under `datasets`. Processing it in Stage 2 also needs a schema and cleaning function.
 
 ## 6. Output layout
 
 ```
 data/
-├── raw/<dataset>/<UTC timestamp>/      committed snapshots, never modified
-├── staging/                            temporary, cleared on each run
-└── metadata/<dataset>/<timestamp>.json one record per run
-logs/ingest_<date>.log
+├── raw/<dataset>/<UTC timestamp>/                    committed snapshots, never modified
+├── staging/                                          temporary, cleared on each run
+├── metadata/<dataset>/<timestamp>.json               one ingest record per run
+├── processed/
+│   ├── _staging/                                     temporary Spark output
+│   └── reviews/platform=<name>/review_year=<yyyy>/   published Parquet, one file per folder
+└── processing_runs/<timestamp>.json                  one record per successful Stage 2 run
+logs/ingest_<date>.log, logs/transform_<date>.log
 ```
 
 Timestamps are UTC in the form `2026-10-20T16-52-20Z` (hyphens instead of colons so they are valid Windows file names).
 
-### Metadata record
+### Ingest metadata record
 
 ```json
 {
@@ -121,8 +157,45 @@ Timestamps are UTC in the form `2026-10-20T16-52-20Z` (hyphens instead of colons
 
 A download counts as **unchanged** only if the algorithm matches and every file's name, size, and hash is identical to the last `new` record.
 
-## 7. Maintenance
+### Stage 2 run record
 
-- **Growth:** every run writes a metadata record, including unchanged runs. Snapshots only accumulate when the data changes. No retention policy exists yet.
-- **Logs:** one file per day, never pruned automatically.
-- **Changing the hash algorithm:** old and new hashes are not comparable. The script treats a mismatch as changed and stores a new snapshot.
+```json
+{
+  "run_timestamp": "2026-10-23T14-50-00Z",
+  "status": "success",
+  "inputs": {"google_reviews": "2026-10-21T15-05-31Z", "ios_dataset": "2026-10-21T15-05-32Z"},
+  "rows": {"google": 161, "ios_raw": 10588, "ios_after_dedup": 10585,
+           "ios_duplicates_removed": 3, "output": 10746},
+  "quality_checks": [{"name": "row_reconciliation", "passed": true, "detail": "..."}],
+  "output_path": "data/processed/reviews",
+  "partition_columns": ["platform", "review_year"],
+  "format": "parquet (snappy)",
+  "spark_version": "4.2.0"
+}
+```
+
+Stage 2 skips when the newest successful record's `inputs` match the latest raw snapshots and the output folder exists.
+
+## 7. Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `Could not find kaggle.json` or a 401 error | Credentials not found | Check the env var is set **in this terminal** (`Test-Path env:KAGGLE_API_TOKEN`) or the file is in `.kaggle\`. Restart the terminal after `setx`. |
+| 403 or 404 from Kaggle | Token rejected, terms not accepted, or wrong `kaggle_id` | Regenerate the token, accept the dataset terms in a browser, and copy `owner/dataset-name` from the dataset URL. |
+| `running scripts is disabled on this system` | PowerShell execution policy | `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned` |
+| `HADOOP_HOME is not set` | Windows Spark setup missing | See Spark on Windows above |
+| `Hadoop bin directory does not exist: ...\bin` | `HADOOP_HOME` points one folder too high | Point it at the folder that contains `bin` |
+| `UnsatisfiedLinkError ... NativeIO$Windows.access0` | `hadoop.dll` not found, or a build that does not match | Check that `bin` holds the real `hadoop.dll` (not an empty file). Try another build version. |
+| `Set transform.google_app_name in config.yaml` | Placeholder app name | Set the real app name |
+| `[FAIL] <check>` and `DataQualityError` | The data broke a quality rule | Read the failing check's detail in the log. Nothing was published. Fix the cause and run with `--force`. |
+| `nothing to do` | These snapshots were already processed | Expected. Use `--force` to reprocess. |
+| `FutureWarning ... pandas >= 3.0.0` | PySpark and pandas 3 | Harmless here, since nothing uses `toPandas()` or pandas UDFs |
+| `SUCCESS: The process with PID ... has been terminated` | Windows cleaning up Spark's child processes | Ignore |
+
+## 8. Maintenance and limitations
+
+- **Growth:** every ingest run writes a metadata record, including unchanged runs. Raw snapshots only accumulate when the data changes. Stage 2 overwrites `data/processed/reviews` on each reprocess, and run records accumulate. No retention policy exists yet.
+- **Logs:** one file per day per stage, never pruned automatically.
+- **Changing the hash algorithm:** old and new hashes are not comparable. Ingest treats a mismatch as changed and stores a new snapshot.
+- **Crash recovery:** a raw snapshot folder with no metadata record is uncommitted. Staging folders are cleared at the start of the next run. If Stage 2 dies between its two publish renames, `reviews` can be missing while `reviews_previous` exists. Rename it back, or rerun with `--force`.
+- **Limitations:** no lock against overlapping runs, no retries for transient network errors, and timestamps without a timezone are assumed to be UTC.
