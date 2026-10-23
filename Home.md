@@ -1,1 +1,3 @@
-Please find pages on the right for documentation.
+Please find the following pages on the right: 
+- Design & Decisions
+- Runbook
