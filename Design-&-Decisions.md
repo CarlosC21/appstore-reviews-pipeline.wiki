@@ -41,6 +41,11 @@ How each stage works and why it is built this way. For setup and operations, see
 
 Nothing to join, so the job **unions** both sources into one review table with a `platform` column. The key is `(platform, review_id)`. Fields that exist on one side only (`thumbs_up`, `app_version`, `is_edited`, `app_id`) stay null on the other side.
 
+### Source notes
+
+- The Google source does not name its app, so `app_name` for Google rows is the dataset title.
+- 8,972 WhatsApp reviews remain after deduplication, because the 3 duplicates were WhatsApp reviews.
+
 ### How it works
 
 1. Resolve the latest snapshots through the ingest metadata (never a hardcoded folder). Skip if these snapshots were already processed.
@@ -59,8 +64,45 @@ Nothing to join, so the job **unions** both sources into one review table with a
 - **Parse failures are counted, not hidden.** `try_to_timestamp` turns a bad value into null (Spark 4 runs in ANSI mode, where `to_timestamp` raises), and a quality check requires zero failures.
 - **Timestamps are assumed UTC.** Three of the four source timestamp columns carry no timezone. The session timezone is set to UTC in one place. The fourth states `Z` and is parsed from the data.
 - **Union by name.** `unionByName(allowMissingColumns=True)` matches columns by name, and a fixed column list sets the output order.
-- **Quality gate before the write.** Checks run in a single aggregation, so Spark scans the data once. A failure publishes nothing.
+- **Quality gate before the write.** Checks run in a single aggregation, so Spark scans the data once. A failure publishes nothing. This was tested by deliberately failing a check: the job exited with code 1, and the published table and run records were untouched.
 - **Staging, verify, swap.** A crash or a bad write never reaches the published table. The run record is written last.
 - **Idempotent.** The output is a pure function of the input snapshots, so rerunning is safe, and the run record lets the job skip repeat work.
 - **Partitioned by `platform` and `review_year`.** `repartition` before `partitionBy` gives one file per folder. At about 10,700 rows partitioning is not needed for performance. It demonstrates the pattern, and at this size it produces small files.
-- **Core count is configuration.** `local[*]` ties behavior to the host machine, so the master is set in config (default two threads). On a cluster it would be passed at `spark-submit`, not set in code.
+- **Core count is a named constant.** `local[*]` ties behavior to the host machine, so the session uses an explicit `local[4]`, set in one place (`spark_session.py`). On a cluster the master would be passed at `spark-submit`, not set in code.
+
+## Stage 3: Load into external tables
+
+`src/load/load_tables.py` runs `sql/create_tables.sql` against a persistent Hive metastore (embedded Derby, stored in `data/catalog/`). It defines an external table over `data/processed/reviews/` and validates it against the Stage 2 run record.
+
+**Result:** `reviews_db.reviews`, a Parquet external table with 10,746 rows and 22 registered partitions.
+
+### Table design
+
+| Item | Choice |
+|---|---|
+| Table | `reviews_db.reviews` |
+| Type | External. `DROP TABLE` removes the definition and leaves the files. |
+| Format | Parquet (snappy), as written by Stage 2 |
+| Columns | 20 data columns plus 2 partition columns, with column comments as a light data dictionary |
+| Partitioned by | `platform`, `review_year` (matches the folder layout) |
+| Key | `(platform, review_id)` |
+
+Three views answer the business questions: `v_rating_by_app_year`, `v_developer_response_rate`, and `v_review_length_by_rating`. They are plain aggregations. Ratings and response rates are not comparable across platforms, because the apps, countries, years, and sampling all differ. Google is a 161-row sample, and the App Store crawl captured few developer responses.
+
+### How it works
+
+1. Check that Parquet files and a successful Stage 2 run record exist.
+2. Run the DDL, which is idempotent: create the database, create the external table at the configured location, register the existing partition folders with `MSCK REPAIR TABLE`, and create the views.
+3. Validate the table: its type is `EXTERNAL`, its row count equals the run record, its per-platform counts match, and every partition folder on disk is registered.
+4. Log the query plan for a filtered query to show partition pruning, and print a sample of each view.
+
+### Design decisions
+
+- **External, not managed.** The pipeline owns the files. `--demo-drop` drops the table, confirms all 22 Parquet files are still on disk, and recreates the table from them.
+- **Column types match the Parquet files exactly.** A table type that differs from the file type can fail at read time.
+- **Partition columns come last and are registered explicitly.** They live in the folder names, not in the files, and the metastore does not discover new folders by itself.
+- **Pruning is visible.** A filter on `platform` and `review_year` appears under `PartitionFilters` in the plan, so Spark reads one folder instead of 22.
+- **The load is validated against Stage 2.** Row counts and partitions are compared with the run record and the folders on disk, which ties the stages together.
+- **Idempotent DDL with a templated location.** The SQL file has no machine-specific path, and rerunning it is safe.
+- **Views, not extra tables.** The data is one wide table with no real dimension attributes, so views answer the questions without duplicating data.
+- **Embedded Derby metastore.** Simple and local, but it allows one session at a time. A production setup would use a shared metastore (Hive Metastore or AWS Glue) and object storage.
