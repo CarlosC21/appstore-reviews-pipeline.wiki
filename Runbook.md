@@ -109,8 +109,6 @@ All settings are in `config/config.yaml`. Relative paths are resolved against th
 | `settings.checksum_algorithm` | Hash algorithm, `sha256` by default |
 | `settings.log_level` | `DEBUG`, `INFO`, or `WARNING` |
 | `datasets` | List of `name` and `kaggle_id`. Add an entry to ingest another dataset. |
-| `spark.master` | Threads Spark may use, for example `local[4]` (default `local[2]`) |
-| `spark.shuffle_partitions` | Partitions per shuffle. Spark's default of 200 is far too many for this data size. |
 | `transform.google_app_name` | App name for the Google data (the file does not name its app). The job refuses to run with a blank or `TODO` value. |
 | `transform.partition_columns` | Output partition columns, `[platform, review_year]` |
 
