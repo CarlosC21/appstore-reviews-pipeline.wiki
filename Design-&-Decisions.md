@@ -83,7 +83,7 @@ Nothing to join, so the job **unions** both sources into one review table with a
 | Table | `reviews_db.reviews` |
 | Type | External. `DROP TABLE` removes the definition and leaves the files. |
 | Format | Parquet (snappy), as written by Stage 2 |
-| Columns | 20 data columns plus 2 partition columns, with column comments as a light data dictionary |
+| Columns | 20 data columns, with comments as a light data dictionary, plus 2 partition columns declared in `PARTITION_BY`. |
 | Partitioned by | `platform`, `review_year` (matches the folder layout) |
 | Key | `(platform, review_id)` |
 
