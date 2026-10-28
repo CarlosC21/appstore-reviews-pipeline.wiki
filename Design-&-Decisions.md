@@ -65,6 +65,9 @@ Nothing to join, so the job **unions** both sources into one review table with a
 - **Timestamps are assumed UTC.** Three of the four source timestamp columns carry no timezone. The session timezone is set to UTC in one place. The fourth states `Z` and is parsed from the data.
 - **Union by name.** `unionByName(allowMissingColumns=True)` matches columns by name, and a fixed column list sets the output order.
 - **Quality gate before the write.** Checks run in a single aggregation, so Spark scans the data once. A failure publishes nothing. This was tested by deliberately failing a check: the job exited with code 1, and the published table and run records were untouched.
+- **Checks run on the executors, not the driver.** The six checks are one aggregation that returns a single row, so the driver never receives review data. Checked in the Spark UI: the final stage reads 68 B in 1 record. The scan stage reads the full table (2.9 MiB) from the cache, and its only sizeable output is a 1.2 MiB shuffle of distinct `(platform, review_id)` keys between executors for the uniqueness check. At larger scale that exact distinct count is the part that would grow, and the alternatives are an approximate count or a grouped duplicate check.
+<img width="911" height="198" alt="image" src="https://github.com/user-attachments/assets/5ec49405-3bbf-481c-9396-1e8ee0b4306d" />
+
 - **Staging, verify, swap.** A crash or a bad write never reaches the published table. The run record is written last.
 - **Idempotent.** The output is a pure function of the input snapshots, so rerunning is safe, and the run record lets the job skip repeat work.
 - **Partitioned by `platform` and `review_year`.** `repartition` before `partitionBy` gives one file per folder. At about 10,700 rows partitioning is not needed for performance. It demonstrates the pattern, and at this size it produces small files.
@@ -83,7 +86,7 @@ Nothing to join, so the job **unions** both sources into one review table with a
 | Table | `reviews_db.reviews` |
 | Type | External. `DROP TABLE` removes the definition and leaves the files. |
 | Format | Parquet (snappy), as written by Stage 2 |
-| Columns | 20 data columns, with comments as a light data dictionary, plus 2 partition columns declared in `PARTITION_BY`. |
+| Columns | 20 data columns, with comments as a light data dictionary, plus 2 partition columns declared in `PARTITION BY`. |
 | Partitioned by | `platform`, `review_year` (matches the folder layout) |
 | Key | `(platform, review_id)` |
 
@@ -100,7 +103,7 @@ Three views answer the business questions: `v_rating_by_app_year`, `v_developer_
 
 - **External, not managed.** The pipeline owns the files. `--demo-drop` drops the table, confirms all 22 Parquet files are still on disk, and recreates the table from them.
 - **Column types match the Parquet files exactly.** A table type that differs from the file type can fail at read time.
-- **Partition columns are declared only in PARTITIONED BY,** not in the column list, because they live in the folder names and not in the Parquet files. The metastore doesn’t discover new folders by itself, so MSCK REPAIR TABLE registers them.
+- **Partition columns are declared only in `PARTITIONED BY`,** not in the column list, because they live in the folder names and not in the Parquet files. The metastore doesn’t discover new folders by itself, so `MSCK REPAIR TABLE` registers them.
 - **Pruning is visible.** A filter on `platform` and `review_year` appears under `PartitionFilters` in the plan, so Spark reads one folder instead of 22.
 - **The load is validated against Stage 2.** Row counts and partitions are compared with the run record and the folders on disk, which ties the stages together.
 - **Idempotent DDL with a templated location.** The SQL file has no machine-specific path, and rerunning it is safe.
