@@ -100,7 +100,7 @@ Three views answer the business questions: `v_rating_by_app_year`, `v_developer_
 
 - **External, not managed.** The pipeline owns the files. `--demo-drop` drops the table, confirms all 22 Parquet files are still on disk, and recreates the table from them.
 - **Column types match the Parquet files exactly.** A table type that differs from the file type can fail at read time.
-- **Partition columns come last and are registered explicitly.** They live in the folder names, not in the files, and the metastore does not discover new folders by itself.
+- **Partition columns are declared only in PARTITIONED BY,** not in the column list, because they live in the folder names and not in the Parquet files. The metastore doesn’t discover new folders by itself, so MSCK REPAIR TABLE registers them.
 - **Pruning is visible.** A filter on `platform` and `review_year` appears under `PartitionFilters` in the plan, so Spark reads one folder instead of 22.
 - **The load is validated against Stage 2.** Row counts and partitions are compared with the run record and the folders on disk, which ties the stages together.
 - **Idempotent DDL with a templated location.** The SQL file has no machine-specific path, and rerunning it is safe.
